@@ -1,14 +1,11 @@
 import os
 import select
-import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
 from pathlib import Path
 
 from scapy.all import AsyncSniffer, Ether, IP, Raw, UDP
@@ -17,22 +14,14 @@ from scapy.layers.inet import in4_chksum
 from scapy.utils import checksum
 
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "mininet"))
-
+from integration import PORTS, port_is_open, require, running_network, spawn_process
 from topology import (
     HOST_CONFIG,
     PORT_MACS,
-    SWITCH_CONFIG,
-    build_network,
-    configure_network,
-    create_network,
-    port_is_open,
-    request_termination,
+    defer_signals,
+    handle_termination,
     run_controller,
     stop_process,
-    stop_network,
-    wait_for_switches,
 )
 
 
@@ -44,8 +33,6 @@ CAPTURE_INTERFACES = (
     "s4-eth2",
 )
 CAPTURE_FILTER = "ether proto 0x0800 or ether proto 0x8847"
-TERMINATION_SIGNALS = (signal.SIGHUP, signal.SIGTERM)
-CHILD_START_SIGNALS = (*TERMINATION_SIGNALS, signal.SIGINT)
 
 TOKENS = {
     name: f"p4-mpls-{name}".encode().ljust(32, b".")
@@ -112,35 +99,8 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sock:
 """
 
 
-def require(condition, message):
-    if not condition:
-        raise AssertionError(message)
-
-
 def host_ip(name):
     return HOST_CONFIG[name]["ip"].partition("/")[0]
-
-
-@contextmanager
-def defer_signals():
-    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CHILD_START_SIGNALS)
-    try:
-        yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-
-
-def spawn_node_process(node, command, processes):
-    with defer_signals():
-        process = node.popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        processes.append(process)
-    return process
 
 
 def wait_process(process, description, timeout=5):
@@ -149,11 +109,11 @@ def wait_process(process, description, timeout=5):
     except subprocess.TimeoutExpired as error:
         stop_process(process)
         raise AssertionError(f"{description} timed out") from error
+    returncode = process.poll()
     require(
-        process.returncode == 0,
-        f"{description} failed with status {process.returncode}: {output.strip()}",
+        returncode == 0,
+        f"{description} failed with status {returncode}: {output.decode(errors='replace').strip()}",
     )
-    return output
 
 
 def wait_for_line(process, expected, description, timeout=3):
@@ -161,15 +121,15 @@ def wait_for_line(process, expected, description, timeout=3):
     while time.monotonic() < deadline:
         if process.poll() is not None:
             output, _ = process.communicate()
-            details = output.strip()
+            details = output.decode(errors="replace").strip()
             raise AssertionError(
-                f"{description} exited with status {process.returncode}: {details}"
+                f"{description} exited with status {process.poll()}: {details}"
             )
         readable, _, _ = select.select(
             [process.stdout], [], [], max(0, deadline - time.monotonic())
         )
         if readable:
-            line = process.stdout.readline().rstrip("\n")
+            line = process.stdout.readline().decode(errors="replace").rstrip("\n")
             require(line == expected, f"{description} reported: {line}")
             return
     stop_process(process)
@@ -179,8 +139,8 @@ def wait_for_line(process, expected, description, timeout=3):
 def start_receiver(
     network, destination, source, source_port, destination_port, token, processes
 ):
-    process = spawn_node_process(
-        network.get(destination),
+    process = spawn_process(
+        network.host(destination).popen,
         [
             sys.executable,
             "-u",
@@ -193,6 +153,7 @@ def start_receiver(
             token.hex(),
         ],
         processes,
+        stderr=subprocess.STDOUT,
     )
     wait_for_line(process, "READY", f"{destination} UDP receiver")
     return process
@@ -216,8 +177,8 @@ def deliver_udp(
         token,
         processes,
     )
-    sender = spawn_node_process(
-        network.get(source),
+    sender = spawn_process(
+        network.host(source).popen,
         [
             sys.executable,
             "-c",
@@ -229,16 +190,18 @@ def deliver_udp(
             token.hex(),
         ],
         processes,
+        stderr=subprocess.STDOUT,
     )
     wait_process(sender, f"{source} UDP sender")
     wait_process(receiver, f"{destination} UDP receiver")
 
 
-def send_raw(node, interface, frame, description, processes):
-    process = spawn_node_process(
-        node,
+def send_raw(popen, interface, frame, description, processes):
+    process = spawn_process(
+        popen,
         [sys.executable, "-c", RAW_SEND_CODE, interface, frame.hex()],
         processes,
+        stderr=subprocess.STDOUT,
     )
     wait_process(process, description)
 
@@ -294,31 +257,6 @@ def stop_capture(sniffer, timeout=3):
     if failure is not None:
         raise AssertionError(f"packet capture stop failed: {failure}") from failure
     return list(getattr(sniffer, "results", None) or [])
-
-
-def wait_for_cleanup(processes, shells, interfaces, ports, sniffer, timeout=5):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        process_state = all(
-            process is None or process.poll() is not None for process in processes
-        )
-        shell_state = all(shell.poll() is not None for shell in shells)
-        interface_state = all(
-            not (Path("/sys/class/net") / name).exists() for name in interfaces
-        )
-        port_state = all(not port_is_open(port) for port in ports)
-        thread = getattr(sniffer, "thread", None) if sniffer is not None else None
-        capture_state = thread is None or not thread.is_alive()
-        if (
-            process_state
-            and shell_state
-            and interface_state
-            and port_state
-            and capture_state
-        ):
-            return
-        time.sleep(0.05)
-    raise AssertionError("dataplane test resources were not fully cleaned up")
 
 
 def make_ipv4_frame(
@@ -626,12 +564,11 @@ def verify_negative_cases(packets):
 
 
 def inject_negative_cases(network, processes):
-    h1 = network.get("h1")
-    s1 = network.get("s1")
+    h1_popen = network.host("h1").popen
     mpls_cases = (
         (
             "label-miss",
-            h1,
+            h1_popen,
             "h1-eth0",
             101,
             HOST_CONFIG["h1"]["mac"],
@@ -642,7 +579,7 @@ def inject_negative_cases(network, processes):
         ),
         (
             "bos-zero",
-            h1,
+            h1_popen,
             "h1-eth0",
             104,
             HOST_CONFIG["h1"]["mac"],
@@ -653,7 +590,7 @@ def inject_negative_cases(network, processes):
         ),
         (
             "mpls-expiry",
-            s1,
+            subprocess.Popen,
             "s1-eth2",
             109,
             PORT_MACS["s1"][2],
@@ -663,7 +600,7 @@ def inject_negative_cases(network, processes):
             2,
         ),
     )
-    for name, node, interface, identification, src, dst, label, bos, ttl in mpls_cases:
+    for name, popen, interface, identification, src, dst, label, bos, ttl in mpls_cases:
         frame = make_mpls_frame(
             TOKENS[name],
             identification,
@@ -673,7 +610,7 @@ def inject_negative_cases(network, processes):
             bottom_of_stack=bos,
             mpls_ttl=ttl,
         )
-        send_raw(node, interface, frame, f"{name} sender", processes)
+        send_raw(popen, interface, frame, f"{name} sender", processes)
 
     for name, identification, parameters in (
         ("ipv4-expiry", 102, {"ttl": 1}),
@@ -688,50 +625,25 @@ def inject_negative_cases(network, processes):
         ("ipv4-miss", 108, {"destination": "192.0.2.1"}),
     ):
         frame = make_ipv4_frame(TOKENS[name], identification, **parameters)
-        send_raw(h1, "h1-eth0", frame, f"{name} sender", processes)
+        send_raw(h1_popen, "h1-eth0", frame, f"{name} sender", processes)
 
 
 def run_test(controller, device_config, p4info):
-    ports = [
-        port
-        for config in SWITCH_CONFIG.values()
-        for port in (config["grpc_port"], config["thrift_port"])
-    ]
-    with tempfile.TemporaryDirectory(prefix="p4-mpls-dataplane-") as log_dir:
-        runtime_path = Path(log_dir)
-        network = None
-        shells = []
-        interfaces = []
-        processes = []
-        sniffer = None
-        cleanup_failures = []
-        try:
-            with defer_signals():
-                network = create_network(runtime_path, build=False)
-            try:
-                build_network(network)
-            except BaseException:
-                network = None
-                raise
-            shells = [node.shell for node in [*network.hosts, *network.switches]]
-            interfaces = [
-                intf.name for link in network.links for intf in (link.intf1, link.intf2)
-            ]
-            network.start()
-            configure_network(network)
-            wait_for_switches(network)
-            run_controller(
-                controller,
-                device_config,
-                p4info,
-                election_id=4,
-                controller_timeout=20,
-                process_timeout=30,
-            )
+    processes = []
+    with running_network("p4-mpls-dataplane-", processes) as network:
+        run_controller(
+            controller,
+            device_config,
+            p4info,
+            election_id=4,
+            controller_timeout=20,
+            process_timeout=30,
+        )
 
-            sentinel_interfaces = set()
-            sentinel_seen = threading.Event()
-            sniffer, capture_ready = make_capture(sentinel_interfaces, sentinel_seen)
+        sentinel_interfaces = set()
+        sentinel_seen = threading.Event()
+        sniffer, capture_ready = make_capture(sentinel_interfaces, sentinel_seen)
+        try:
             start_capture(sniffer, capture_ready)
 
             deliver_udp(network, "h1", "h2", 41001, 42001, TOKENS["forward"], processes)
@@ -743,78 +655,38 @@ def run_test(controller, device_config, p4info):
             if not sentinel_seen.wait(timeout=3):
                 missing = sorted(set(CAPTURE_INTERFACES) - sentinel_interfaces)
                 raise AssertionError(f"capture drain marker missing from {missing}")
-
-            captured = stop_capture(sniffer)
-            verify_positive(
-                captured,
-                TOKENS["forward"],
-                "h1",
-                "h2",
-                41001,
-                42001,
-                FORWARD_STAGES,
-            )
-            verify_positive(
-                captured,
-                TOKENS["reverse"],
-                "h2",
-                "h1",
-                42002,
-                41002,
-                REVERSE_STAGES,
-            )
-            verify_negative_cases(captured)
-
-            for switch in network.switches:
-                require(
-                    switch.process.poll() is None,
-                    f"{switch.name}: BMv2 exited during packet tests",
-                )
-            require(
-                all(port_is_open(port) for port in ports),
-                "runtime endpoint closed during packet tests",
-            )
         finally:
             with defer_signals():
-                try:
-                    stop_capture(sniffer)
-                except BaseException as error:
-                    cleanup_failures.append(f"capture stop: {error}")
-                for process in processes:
-                    try:
-                        stop_process(process)
-                    except BaseException as error:
-                        cleanup_failures.append(f"child stop: {error}")
-                if network is not None:
-                    if not shells:
-                        shells = [
-                            node.shell
-                            for node in [*network.hosts, *network.switches]
-                            if node.shell is not None
-                        ]
-                    if not interfaces:
-                        interfaces = [
-                            intf.name
-                            for link in network.links
-                            for intf in (link.intf1, link.intf2)
-                        ]
-                    switch_processes = [switch.process for switch in network.switches]
-                    cleanup_failures.extend(stop_network(network))
-                    try:
-                        wait_for_cleanup(
-                            [*processes, *switch_processes],
-                            shells,
-                            interfaces,
-                            ports,
-                            sniffer,
-                        )
-                    except AssertionError as error:
-                        cleanup_failures.append(str(error))
-            require(not cleanup_failures, "; ".join(cleanup_failures))
+                captured = stop_capture(sniffer)
+        verify_positive(
+            captured,
+            TOKENS["forward"],
+            "h1",
+            "h2",
+            41001,
+            42001,
+            FORWARD_STAGES,
+        )
+        verify_positive(
+            captured,
+            TOKENS["reverse"],
+            "h2",
+            "h1",
+            42002,
+            41002,
+            REVERSE_STAGES,
+        )
+        verify_negative_cases(captured)
 
-        require(runtime_path.exists(), "runtime directory disappeared too early")
-
-    require(not runtime_path.exists(), "runtime directory was not removed")
+        for switch in network.switches.values():
+            require(
+                switch.bmv2.is_running(),
+                f"{switch.name}: BMv2 exited during packet tests",
+            )
+        require(
+            all(port_is_open(port) for port in PORTS),
+            "runtime endpoint closed during packet tests",
+        )
     print("packet-level dataplane integration: PASS")
 
 
@@ -834,15 +706,8 @@ def main():
     for path in (controller, device_config, p4info):
         require(path.is_file(), f"required artifact missing: {path}")
 
-    previous_handlers = {
-        signum: signal.signal(signum, request_termination)
-        for signum in TERMINATION_SIGNALS
-    }
-    try:
+    with handle_termination():
         run_test(controller, device_config, p4info)
-    finally:
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

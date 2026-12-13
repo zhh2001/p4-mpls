@@ -1,0 +1,12 @@
+[project]
+name = "p4-mpls"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["p4net==1.13.1"]
+
+[dependency-groups]
+dev = ["scapy>=2.5"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux'"]

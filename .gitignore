@@ -1,4 +1,5 @@
 build/
+.venv/
 *.log
 *.pcap
 *.py[cod]

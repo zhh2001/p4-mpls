@@ -1,6 +1,9 @@
 P4C ?= p4c-bm2-ss
 P4CFLAGS ?=
-PYTHON ?= python3
+UV ?= uv
+UV_PROJECT_ENVIRONMENT ?= .venv
+export UV_PROJECT_ENVIRONMENT
+PYTHON ?= $(abspath $(UV_PROJECT_ENVIRONMENT)/bin/python)
 SUDO ?= sudo
 GO ?= go
 
@@ -11,7 +14,7 @@ P4INFO := $(BUILD_DIR)/mpls.p4info.txtpb
 CONTROLLER := $(BUILD_DIR)/mpls-controller
 CONTROLLER_SOURCES := $(wildcard controller/*.go)
 
-.PHONY: build p4 controller test run topology clean
+.PHONY: build p4 controller python-env test run topology clean
 
 build: p4 controller
 
@@ -19,19 +22,22 @@ p4: $(BMV2_JSON) $(P4INFO)
 
 controller: $(CONTROLLER)
 
-test: build
-	$(PYTHON) -B tests/test_pipeline.py $(BMV2_JSON) $(P4INFO)
+python-env:
+	$(UV) sync --locked
+
+test: build python-env
+	"$(PYTHON)" -B tests/test_pipeline.py $(BMV2_JSON) $(P4INFO)
 	$(GO) test ./...
 	$(GO) vet ./...
-	$(SUDO) $(PYTHON) -B tests/test_topology.py
-	$(SUDO) $(PYTHON) -B tests/test_controller.py $(CONTROLLER) $(BMV2_JSON) $(P4INFO)
-	$(SUDO) $(PYTHON) -B tests/test_dataplane.py $(CONTROLLER) $(BMV2_JSON) $(P4INFO)
+	$(SUDO) "$(PYTHON)" -B tests/test_topology.py
+	$(SUDO) "$(PYTHON)" -B tests/test_controller.py $(CONTROLLER) $(BMV2_JSON) $(P4INFO)
+	$(SUDO) "$(PYTHON)" -B tests/test_dataplane.py $(CONTROLLER) $(BMV2_JSON) $(P4INFO)
 
-topology: build
-	$(SUDO) $(PYTHON) -B mininet/topology.py
+topology: build python-env
+	$(SUDO) "$(PYTHON)" -B topology.py
 
-run: build
-	$(SUDO) $(PYTHON) -B mininet/topology.py \
+run: build python-env
+	$(SUDO) "$(PYTHON)" -B topology.py \
 		--controller $(CONTROLLER) --device-config $(BMV2_JSON) --p4info $(P4INFO)
 
 $(BMV2_JSON) $(P4INFO) &: $(P4_SOURCE)

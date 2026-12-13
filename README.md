@@ -1,6 +1,6 @@
 # p4-mpls
 
-This is a small bidirectional MPLS forwarding lab built with P4_16, BMv2, P4Runtime, and Mininet. A Go controller loads the pipeline and installs the static forwarding entries for four switches.
+This is a small bidirectional MPLS forwarding lab built with P4_16, BMv2, P4Runtime, and [P4Net](https://github.com/zhh2001/p4net). A Go controller loads the pipeline and installs the static forwarding entries for four switches.
 
 ## Topology
 
@@ -27,11 +27,11 @@ The pipeline uses a uniform TTL model. PUSH decrements the IPv4 TTL and copies t
 - Linux, GNU Make 4.3 or newer, and root access through `sudo`
 - `p4c-bm2-ss` with P4_16/v1model support
 - BMv2 `simple_switch_grpc`
-- Mininet and Python 3 with Scapy's MPLS support
+- [uv](https://docs.astral.sh/uv/) for the Python 3.10+ environment, with P4Net 1.13.1 and Scapy resolved in `uv.lock`
 - iproute2 `ip`, `ethtool`, procps `sysctl`, iputils `ping`, and libpcap
 - Go 1.25 or newer (`go.mod` selects the 1.25.3 toolchain)
 
-The P4Runtime servers listen on `127.0.0.1:50051` through `50054`; BMv2's Thrift ports are `9090` through `9093`. These ports and the topology's fixed interface names must be free before a run starts.
+The P4Runtime servers listen on `127.0.0.1:50051` through `50054`. BMv2's Thrift ports are `9090` through `9093`. These ports, the switch interface names, and the `h1` and `h2` network namespace names must be free before a run starts.
 
 ## Build and run
 
@@ -43,20 +43,20 @@ make build
 
 The three artifacts are written to `build/mpls.json`, `build/mpls.p4info.txtpb`, and `build/mpls-controller`.
 
-Start the topology, program all four switches, and enter the Mininet CLI:
+Use `make run` to sync the uv environment, start the topology, and open the P4Net shell:
 
 ```sh
 make run
 ```
 
-The controller installs the pipeline and entries, verifies them by readback, and exits before the CLI opens.
+The controller installs the pipeline and entries, verifies them by readback, and exits before the shell opens. Use `make topology` to open the shell with four empty switches for a separate controller.
 
 Once the CLI opens, the path can be checked in both directions:
 
 ```text
-mininet> h1 ping -c 3 10.0.2.2
-mininet> h2 ping -c 3 10.0.1.1
-mininet> exit
+p4net> h1 ping h2 3
+p4net> h2 ping h1 3
+p4net> exit
 ```
 
 Run the complete build and integration suite with:
@@ -65,7 +65,7 @@ Run the complete build and integration suite with:
 make test
 ```
 
-The Makefile invokes `sudo` for tests that create Mininet links or capture packets. The suite checks both label paths and TTLs at every link, drop cases, and resource cleanup. Generated artifacts stay under `build/` and can be removed with `make clean`.
+The Makefile syncs `.venv/` as your user and invokes `sudo` for commands that create namespaces or capture packets. The suite checks both label paths and TTLs at every link, drop cases, and resource cleanup on exit and interruption. Build artifacts stay under `build/` and can be removed with `make clean`.
 
 ## Limits
 
